@@ -1,0 +1,252 @@
+name: Windows Tailscale RDP (6h)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+
+jobs:
+  windows-6h:
+    runs-on: windows-2022
+    timeout-minutes: 360
+
+    steps:
+      - name: ⚡ Cài đặt Tailscale
+        shell: pwsh
+        run: |
+          $uri = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          $out = "$env:TEMP\tailscale.msi"
+          Write-Host "Downloading Tailscale..."
+          Invoke-WebRequest -Uri $uri -OutFile $out -UseBasicParsing
+
+          Write-Host "Installing Tailscale (silent)..."
+          $proc = Start-Process msiexec.exe -ArgumentList "/i `"$out`" /qn /norestart" -Wait -PassThru -NoNewWindow
+          Write-Host "MSI Exit code: $($proc.ExitCode)"
+
+          Start-Sleep -Seconds 10
+
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+          if (Test-Path $ts) {
+            & $ts version
+          } else {
+            Write-Error "tailscale.exe not found!"
+            exit 1
+          }
+
+      - name: 🔗 Kết nối Tailscale
+        shell: pwsh
+        run: |
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            Write-Error "Thiếu secret TS_AUTHKEY (Settings > Secrets and variables > Actions)"
+            exit 1
+          }
+
+          $HOSTNAME = "gh-rdp-$env:GITHUB_RUN_ID"
+          & $ts up --authkey="$env:TS_AUTHKEY" --hostname="$HOSTNAME" --unattended --accept-dns=false --reset
+          Start-Sleep -Seconds 5
+
+          Write-Host "⏳ Đợi IP Tailscale (tối đa 120 giây)..."
+          $TS_IP_ADDR = $null
+          for ($i = 1; $i -le 60; $i++) {
+            $ipRaw = & $ts ip -4 2>$null
+            if ($ipRaw -and "$ipRaw".Trim() -ne "") {
+              $TS_IP_ADDR = ("$ipRaw" -split '\s+')[0].Trim()
+              Write-Host "✅ Đã nhận IP: $TS_IP_ADDR"
+              break
+            }
+            Write-Host "   Đợi lần $i/60..."
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not $TS_IP_ADDR) {
+            Write-Error "Không lấy được IP Tailscale — kiểm tra lại TS_AUTHKEY"
+            exit 1
+          }
+
+          "TS_IP=$TS_IP_ADDR" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TS_HOST=$HOSTNAME" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          Write-Host ""
+          Write-Host "╔═══════════════════════════════════════╗"
+          Write-Host "║   TAILSCALE CONNECTION INFO          ║"
+          Write-Host "╠═══════════════════════════════════════╣"
+          Write-Host "║ 🆔 Hostname : $HOSTNAME"
+          Write-Host "║ 📌 IP       : $TS_IP_ADDR"
+          Write-Host "╚═══════════════════════════════════════╝"
+          Write-Host ""
+
+      - name: 🖥️ Bật Remote Desktop (RDP)
+        shell: pwsh
+        run: |
+          $username = $env:USERNAME
+          Write-Host "Current user: $username"
+
+          $password = "Runner@123456"
+
+          # Set password
+          net user $username $password
+
+          # Bật Remote Desktop
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
+
+          # Mở firewall
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+          New-NetFirewallRule -DisplayName "RDP-In" -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow -ErrorAction SilentlyContinue
+
+          Restart-Service TermService -Force -ErrorAction SilentlyContinue
+
+          Write-Host "✅ Remote Desktop đã được bật"
+          Write-Host "Username : $username"
+          Write-Host "Password : $password"
+
+          "RDP_USER=$username" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RDP_PASS=$password" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 📦 Xuất thông tin kết nối
+        shell: pwsh
+        run: |
+          $conn = @{
+            repository = $env:GITHUB_REPOSITORY
+            run_id     = $env:GITHUB_RUN_ID
+            run_url    = "https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+            vpn        = "tailscale"
+            ts_host    = $env:TS_HOST
+            ts_ip      = $env:TS_IP
+            rdp_user   = $env:USERNAME
+            rdp_pass   = $env:RDP_PASS
+            rdp_port   = 3389
+          } | ConvertTo-Json
+          $conn | Out-File -FilePath connection.json -Encoding utf8
+          $uri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/contents/connection.json"
+          $hdr = @{ Authorization = "Bearer $env:GITHUB_TOKEN"; Accept = "application/vnd.github+json" }
+          $body = @{ message = "status"; content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($conn)); branch = "runner-status" }
+          try {
+            $sha = (Invoke-RestMethod -Method Get -Uri "$uri`?ref=runner-status" -Headers $hdr -ErrorAction Stop).sha
+            $body.sha = $sha
+          } catch { }
+          try {
+            Invoke-RestMethod -Method Put -Uri $uri -Headers $hdr -ContentType "application/json" `
+              -Body ([Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Compress))) -ErrorAction Stop | Out-Null
+            Write-Host "📡 Đã push connection.json lên runner-status"
+          } catch {
+            Write-Host "⚠️ Push lỗi: $($_.Exception.Message)"
+          }
+
+      - name: 📤 Upload thông tin kết nối
+        uses: actions/upload-artifact@v4
+        with:
+          name: connection-info
+          path: connection.json
+          overwrite: true
+          if-no-files-found: warn
+
+      - name: 📊 Hiển thị thông tin kết nối
+        shell: pwsh
+        run: |
+          Write-Host ""
+          Write-Host "╔══════════════════════════════════════════════╗"
+          Write-Host "║      WINDOWS TAILSCALE RDP - 6 GIỜ           ║"
+          Write-Host "╠══════════════════════════════════════════════╣"
+          Write-Host "║ 📡 Tailscale IP : ${{ env.TS_IP }}"
+          Write-Host "║ 🆔 Hostname     : ${{ env.TS_HOST }}"
+          Write-Host "║ 👤 Username     : ${{ env.RDP_USER }}"
+          Write-Host "║ 🔑 Password     : ${{ env.RDP_PASS }}"
+          Write-Host "║ 🔌 Port         : 3389"
+          Write-Host "║ ⏰ Tổng thời gian: 21600 giây (6 tiếng)      ║"
+          Write-Host "╠══════════════════════════════════════════════╣"
+          Write-Host "║ 📱 Cách kết nối:                            ║"
+          Write-Host "║   1. Bật Tailscale trên máy bạn (cùng tailnet)║"
+          Write-Host "║   2. Mở Remote Desktop Connection           ║"
+          Write-Host "║   3. Gõ: ${{ env.TS_IP }}                   ║"
+          Write-Host "║   4. Login bằng username/password ở trên    ║"
+          Write-Host "╚══════════════════════════════════════════════╝"
+          Write-Host ""
+
+          Write-Host "💻 THÔNG SỐ MÁY ẢO:"
+          Write-Host "CPU  : $env:NUMBER_OF_PROCESSORS cores"
+          $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
+          Write-Host "RAM  : ${ram} GB"
+          $disk = Get-PSDrive C
+          Write-Host "Disk : $([math]::Round($disk.Free / 1GB, 1)) GB free"
+          Write-Host ""
+
+      - name: 🔄 Keep Alive Chống Timeout (21600s)
+        shell: pwsh
+        run: |
+          Write-Host "🚀 BẮT ĐẦU ĐẾM NGƯỢC 21600 GIÂY (6 TIẾNG)"
+
+          $totalSeconds = 21600
+          $startTime = Get-Date
+          $endTime = $startTime.AddSeconds($totalSeconds)
+
+          Write-Host "⏰ Thời gian kết thúc: $($endTime.ToString('HH:mm:ss dd/MM/yyyy'))"
+          Write-Host ""
+
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+          $counter = 0
+
+          $statusUri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/contents/connection.json"
+          $apiHdr = @{ Authorization = "Bearer $env:GITHUB_TOKEN"; Accept = "application/vnd.github+json" }
+
+          function Push-Status([string]$ip, [string]$hostName, [string]$userName, [string]$pass) {
+            $conn = @{
+              repository = $env:GITHUB_REPOSITORY
+              run_id     = $env:GITHUB_RUN_ID
+              run_url    = "https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+              vpn        = "tailscale"
+              ts_host    = $hostName
+              ts_ip      = $ip
+              rdp_user   = $userName
+              rdp_pass   = $pass
+              rdp_port   = 3389
+              ts         = (Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ")
+            } | ConvertTo-Json
+            $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($conn))
+            $body = @{ message = "status"; content = $b64; branch = "runner-status" }
+            try {
+              $sha = (Invoke-RestMethod -Method Get -Uri "$statusUri`?ref=runner-status" -Headers $apiHdr -ErrorAction Stop).sha
+              $body.sha = $sha
+            } catch { }
+            try {
+              Invoke-RestMethod -Method Put -Uri $statusUri -Headers $apiHdr -ContentType "application/json" `
+                -Body ([Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Compress))) -ErrorAction Stop | Out-Null
+              Write-Host "📡 Đã đẩy trạng thái: IP=$ip"
+            } catch {
+              Write-Host "⚠️ Push status lỗi: $($_.Exception.Message)"
+            }
+          }
+
+          while ((Get-Date) -lt $endTime) {
+            $remainingSeconds = [math]::Floor(($endTime - (Get-Date)).TotalSeconds)
+            if ($remainingSeconds -le 0) { break }
+
+            $ip = ""
+            $tsStatus = "❌"
+            try {
+              $ipRaw = & $ts ip -4 2>$null
+              if ($ipRaw -and "$ipRaw".Trim() -ne "") {
+                $ip = ("$ipRaw" -split '\s+')[0].Trim()
+                $tsStatus = "✅"
+              }
+            } catch {}
+
+            $counter++
+            Write-Host "[$counter] ⏳ Còn lại: $remainingSeconds giây | Tailscale: $tsStatus IP:${ip} | Lúc: $(Get-Date -Format 'HH:mm:ss')"
+
+            Push-Status -ip $ip -hostName $env:TS_HOST -userName $env:USERNAME -pass $env:RDP_PASS
+
+            Start-Sleep -Seconds 30
+          }
+
+          Write-Host ""
+          Write-Host "⏰ ĐÃ HOÀN TẤT 21600 GIÂY (6 TIẾNG)!"
+          
